@@ -3,11 +3,15 @@
 !.env.example
 .venv/
 node_modules/
+web/dist/
+web/.vite/
 .workbuddy/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
 data/
+uploads/
 *.log
 *.egg-info/
 .DS_Store
+tests/.crewai-test-storage/

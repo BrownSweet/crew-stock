@@ -1,7 +1,17 @@
-FROM python:3.12-slim-bookworm AS build
+# syntax=docker/dockerfile:1.7
+FROM node:22-bookworm-slim AS frontend
+RUN npm install --global pnpm@9.15.9
+WORKDIR /build/web
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY web/ ./
+ARG VITE_BASE_PATH=/
+RUN VITE_BASE_PATH=${VITE_BASE_PATH} pnpm build
+
+FROM ghcr.io/astral-sh/uv:0.11.19 AS uv-bin
+FROM python:3.12-slim-bookworm AS backend
 ARG TARGETARCH
-WORKDIR /app
-RUN pip install --no-cache-dir uv==0.11.19
+COPY --from=uv-bin /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 ARG LONGBRIDGE_VERSION=v0.28.7
 RUN case "$TARGETARCH" in \
@@ -11,40 +21,43 @@ RUN case "$TARGETARCH" in \
     esac && \
     curl --fail --location --retry 3 "https://assets.lbkrs.com/github/release/longbridge-terminal/${LONGBRIDGE_VERSION}/longbridge-terminal-linux-musl-${TARGETARCH}.tar.gz" -o /tmp/longbridge.tgz && \
     echo "$checksum  /tmp/longbridge.tgz" | sha256sum -c - && \
-    tar -xzf /tmp/longbridge.tgz -C /usr/local/bin longbridge
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project --no-editable
-COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
-
-FROM python:3.12-slim-bookworm AS frontend-build
-ARG VITE_BASE_PATH=/
-COPY web /build/web
-COPY scripts/build_web.py /build/build_web.py
-RUN python /build/build_web.py --base "${VITE_BASE_PATH}" /build/web /build/dist
-
-FROM python:3.12-slim-bookworm
-RUN groupadd -g 10001 agent && useradd -u 10001 -g agent -m agent && \
-    mkdir -p /data /home/agent/.longbridge && \
-    ln -s /tmp /home/agent/.local && \
-    ln -s /tmp /home/agent/.cache && \
-    chown -R agent:agent /data /home/agent
-COPY --from=build /app/.venv /app/.venv
-COPY --from=build /usr/local/bin/longbridge /usr/local/bin/longbridge
-COPY --from=frontend-build /build/dist /app/web
-COPY skills /app/skills
-COPY seed /app/seed
-COPY licenses /app/licenses
-COPY src /app/src
-COPY scripts/migrate_sqlite_to_mysql.py /app/scripts/migrate_sqlite_to_mysql.py
+    tar -xzf /tmp/longbridge.tgz -C /usr/local/bin longbridge && rm -f /tmp/longbridge.tgz
 WORKDIR /app
-ENV PATH="/app/.venv/bin:$PATH" APP_ROOT=/app DATA_DIR=/data HOME=/home/agent \
-    PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
-    CREWAI_TELEMETRY_DISABLED=true OTEL_SDK_DISABLED=true CREWAI_TRACING_ENABLED=false \
-    XDG_CACHE_HOME=/tmp/cache XDG_CONFIG_HOME=/tmp/config XDG_DATA_HOME=/tmp/share \
-    CREWAI_STORAGE_DIR=/data/crewai COOKIE_SECURE=true
-USER 10001:10001
-EXPOSE 8000
-HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=3 \
-    CMD python -c "import urllib.request; from crew_stock.config import BASE_PATH; urllib.request.urlopen('http://127.0.0.1:8000' + BASE_PATH + 'api/health', timeout=4)"
-CMD ["uvicorn", "crew_stock.app:application", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock ./
+COPY src/ ./src/
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-editable
+
+FROM python:3.12-slim-bookworm AS runtime
+ARG VITE_BASE_PATH=/
+ARG APP_VERSION=0.1.0
+LABEL org.opencontainers.image.title="Zhangzui" org.opencontainers.image.version="${APP_VERSION}"
+RUN apt-get update && apt-get install -y --no-install-recommends nginx supervisor ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf \
+    && groupadd --gid 10001 app && useradd --uid 10001 --gid app --create-home app
+WORKDIR /app
+ENV PATH="/opt/venv/bin:${PATH}" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    API_HOST=127.0.0.1 API_PORT=8000 DATA_DIR=/app/data UPLOAD_DIR=/app/uploads \
+    AUTO_MIGRATE=1 CREWAI_STORAGE_DIR=/app/data/crewai TZ=Asia/Shanghai \
+    CREWAI_TELEMETRY_DISABLED=true OTEL_SDK_DISABLED=true CREWAI_TRACING_ENABLED=false
+COPY --from=backend /opt/venv /opt/venv
+COPY --from=backend /usr/local/bin/longbridge /usr/local/bin/longbridge
+COPY alembic.ini ./
+COPY alembic/ ./alembic/
+COPY skills/ ./skills/
+COPY licenses/ ./licenses/
+COPY --from=frontend /build/web/dist /usr/share/nginx/html
+COPY docker/nginx.conf /etc/nginx/nginx.conf
+COPY docker/nginx.conf.template docker/render_nginx.py /tmp/nginx-build/
+RUN python /tmp/nginx-build/render_nginx.py "${VITE_BASE_PATH}" /tmp/nginx-build/nginx.conf.template /etc/nginx/conf.d/app.conf \
+    && rm -rf /tmp/nginx-build \
+    && mkdir -p /app/data /app/uploads /home/app/.longbridge \
+    && chown -R app:app /app /home/app
+COPY docker/supervisord.conf /etc/supervisor/app.conf
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/app-entrypoint
+USER app
+EXPOSE 8080
+VOLUME ["/app/data", "/app/uploads", "/home/app/.longbridge"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 CMD ["zhangzui", "healthcheck"]
+ENTRYPOINT ["app-entrypoint"]
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/app.conf"]
